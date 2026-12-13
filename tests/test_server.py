@@ -7,6 +7,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import server
 
@@ -73,6 +74,48 @@ class DashboardTests(unittest.TestCase):
         data = dashboard.data()
         self.assertEqual(data["jobs"][0]["status"], "queued")
         self.assertIsNone(data["jobs"][0]["duration_seconds"])
+
+    def test_latest_observed_attempt_is_used_for_every_jobs_page(self):
+        calls = []
+
+        def rerun(method, path):
+            calls.append(path)
+            if "/jobs?" in path:
+                page = int(path.rsplit("page=", 1)[1])
+                ids = {1: (1, 2), 2: (3,)}[page]
+                return {"jobs": [{"id": job_id, "status": "in_progress", "labels": ["linux"]}
+                                 for job_id in ids], "total_count": 3}
+            attempt = 2 if "status=queued" in path else 1
+            return {"workflow_runs": [{"id": 4, "run_attempt": attempt, "status": "in_progress"}]}
+
+        dashboard = server.Dashboard(self.config, rerun)
+        dashboard.PAGE_SIZE = 2
+        data = dashboard.data()
+        self.assertEqual([job["id"] for job in data["jobs"]], [1, 2, 3])
+        self.assertEqual([path for path in calls if "/jobs?" in path], [
+            "/repos/owner/repo/actions/runs/4/attempts/2/jobs?per_page=2&page=1",
+            "/repos/owner/repo/actions/runs/4/attempts/2/jobs?per_page=2&page=2",
+        ])
+
+    def test_completed_job_with_missing_or_reversed_timestamps_has_no_duration(self):
+        for completed_at in (None, "2023-12-31T23:59:59Z"):
+            with self.subTest(completed_at=completed_at):
+                def transport(method, path):
+                    result = self.transport(method, path)
+                    if "/jobs?" in path:
+                        result["jobs"][0]["completed_at"] = completed_at
+                    return result
+
+                data = server.Dashboard(self.config, transport).data()
+                self.assertIsNone(data["jobs"][0]["duration_seconds"])
+
+    def test_only_reports_macos_version_when_available(self):
+        for product_version in ("27.2.1", ""):
+            with self.subTest(product_version=product_version), patch(
+                "server.platform.mac_ver", return_value=(product_version, ("", "", ""), "")
+            ):
+                data = server.Dashboard(self.config, self.transport).data()
+                self.assertEqual(data["fleet"]["macos_version"], product_version or None)
 
     def test_active_runs_paginate_beyond_first_three_and_report_safety_truncation(self):
         self.config.repositories = ("repo",)
