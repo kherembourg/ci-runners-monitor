@@ -3,6 +3,7 @@
 import argparse
 import datetime as dt
 import json
+import platform
 import shutil
 import sys
 import threading
@@ -21,9 +22,14 @@ def seconds(start, end):
     try:
         a = dt.datetime.fromisoformat(start.replace("Z", "+00:00"))
         b = dt.datetime.fromisoformat(end.replace("Z", "+00:00")) if end else dt.datetime.now(dt.timezone.utc)
-        return max(0, int((b - a).total_seconds()))
+        elapsed = (b - a).total_seconds()
+        return int(elapsed) if elapsed >= 0 else None
     except (AttributeError, TypeError, ValueError):
         return None
+
+
+def run_revision(run):
+    return run.get("run_attempt") or 1, run.get("updated_at") or ""
 
 
 class Dashboard:
@@ -37,10 +43,12 @@ class Dashboard:
         self.snapshot, self.expires = None, 0
         self.repo_snapshots = {repo: {} for repo in config.repositories}
         self.repo_fetched = {repo: None for repo in config.repositories}
+        macos_version = platform.mac_ver()[0]
+        self.macos_version = macos_version or None
 
     def _repo_jobs(self, repo):
         root = "/repos/{}/{}/actions".format(self.config.owner, repo)
-        runs, seen = [], set()
+        runs = {}
         # Keep the ten most recent runs, plus every active run. Pagination has an
         # explicit safety ceiling; callers receive truncated coverage if reached.
         truncated = False
@@ -51,8 +59,12 @@ class Dashboard:
                 result = self.transport("GET", root + "/runs?per_page={}&page={}{}".format(size, page, query))
                 batch = result.get("workflow_runs", [])
                 for run in batch:
-                    if run.get("id") not in seen:
-                        seen.add(run.get("id")); runs.append(run)
+                    run_id = run.get("id")
+                    if run_id is None:
+                        continue
+                    previous = runs.get(run_id)
+                    if previous is None or run_revision(run) >= run_revision(previous):
+                        runs[run_id] = run
                 if not query:
                     break
                 if len(batch) < self.PAGE_SIZE:
@@ -63,20 +75,27 @@ class Dashboard:
                     truncated = True
                 page += 1
         found = {}
-        for run in runs:
+        for run_id, run in runs.items():
             if run.get("status") not in ("queued", "in_progress", "completed"):
                 continue
+            attempt = run.get("run_attempt") or 1
+            endpoint = "{}/runs/{}/attempts/{}/jobs".format(root, run_id, attempt)
             page = 1
             while page <= self.MAX_PAGES:
-                result = self.transport("GET", root + "/runs/{}/jobs?per_page={}&page={}".format(run.get("id"), self.PAGE_SIZE, page))
-                batch = result.get("jobs", [])
+                result = self.transport("GET", endpoint + "?per_page={}&page={}".format(self.PAGE_SIZE, page))
+                batch = result["jobs"]
+                if not isinstance(batch, list):
+                    raise ValueError("invalid GitHub jobs page")
                 for job in batch:
                     lanes = [name for name, lane in self.config.lanes.items() if lane.label in (job.get("labels") or ())]
                     if len(lanes) != 1 or job.get("id") is None:
                         continue
                     started, completed = job.get("started_at"), job.get("completed_at")
-                    duration = (seconds(started, completed) if job.get("status") == "completed" else
-                                seconds(started, None) if job.get("status") == "in_progress" else None)
+                    duration = None
+                    if job.get("status") == "completed" and completed:
+                        duration = seconds(started, completed)
+                    elif job.get("status") == "in_progress":
+                        duration = seconds(started, None)
                     steps = [{"name": step.get("name", ""), "status": step.get("status", ""), "conclusion": step.get("conclusion")} for step in job.get("steps", [])]
                     found[str(job["id"])] = {"id": job["id"], "repo": repo, "name": job.get("name", ""),
                         "workflow": run.get("name", ""), "status": job.get("status", "unknown"), "conclusion": job.get("conclusion"),
@@ -153,7 +172,8 @@ class Dashboard:
             return {"updated_at": iso_now(), "github": {"ok": github_ok, "error": "GitHub API unavailable; check the connection and Actions permissions" if stale else None,
                     "fetched_at": fetched, "repos": [{"repo": repo, "fetched_at": self.repo_fetched[repo], "stale": repo in stale,
                     "error": errors.get(repo)} for repo in self.config.repositories]},
-                "fleet": {"capacity": self.config.max_vms, "occupied": len(ledger), "disk_free_gb": round(usage.free / 1024**3, 2),
+                "fleet": {"capacity": self.config.max_vms, "occupied": len(ledger), "macos_version": self.macos_version,
+                    "disk_free_gb": round(usage.free / 1024**3, 2),
                     "disk_total_gb": round(usage.total / 1024**3, 2), "slots": slots, "error": ledger_error},
                 "jobs": list(merged.values()), "coverage": {"repos": len(self.config.repositories), "runs_per_repo": 10,
                     "truncated": bool(truncated), "truncated_repos": truncated}, "owner": self.config.owner}

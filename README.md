@@ -10,7 +10,7 @@ See the queue, running jobs, recent outcomes, runner capacity, and infrastructur
 
 - **Live queue:** all observed queued and in-progress workflow runs, with job and repository filters.
 - **Recent results:** pass rate, durations, trend, and per-repository/job breakdown from a recent window—not lifetime statistics.
-- **Local capacity:** reserved VM slots, runner phase, and free disk space from the controller's state directory.
+- **Local capacity:** reserved VM slots, runner phase, free disk space, and the host macOS version when available.
 - **Actionable alerts:** controller issues appear before job failures; failed jobs link to GitHub when a safe URL exists.
 - **Honest freshness:** separate GitHub fetch and local-read times, stale repository warnings, and explicit pagination-truncation alerts.
 
@@ -57,9 +57,13 @@ launchctl print "gui/$(id -u)/local.ci-runners-monitor"
 
 To stop it: `launchctl bootout "gui/$(id -u)/local.ci-runners-monitor"`. This template contains no machine-specific paths or credentials.
 
+### After a macOS host upgrade
+
+The Runner fleet panel reports the host macOS product version. Use `sw_vers` to record the build, and qualify Tart and the configured guests on this machine after upgrading. Run the controller's [qualification checklist](../../../ci-runners/blob/main/docs/qualification.md), including two concurrent macOS guests if the local capacity supports them. Dashboard availability only verifies that the monitor is responding.
+
 ## Data and limits
 
-The recent-result window includes the **10 latest workflow runs per repository** plus all discoverable queued/in-progress runs. Active runs and their jobs are paginated in batches of 100, with a safety ceiling of 100 pages per list. `coverage.truncated_repos` identifies repositories where an API result window or that ceiling prevented complete collection; it does **not** claim lifetime coverage. Durations require usable GitHub timestamps.
+The recent-result window includes the **10 latest workflow runs per repository** plus all discoverable queued/in-progress runs. Jobs come from the newest observed attempt of each run, including across pages, so reruns are measured for that attempt. Active runs and jobs are paginated in batches of 100, with a safety ceiling of 100 pages per list. `coverage.truncated_repos` identifies repositories where an API result window or that ceiling prevented complete collection; it does **not** claim lifetime coverage. Completed job durations require both GitHub timestamps in chronological order.
 
 The browser refreshes every 20 seconds; a fresh page render does not imply a fresh GitHub fetch. `github.fetched_at` is the **most recent** successful repository fetch, `github.repos[]` holds each repository's own fetch time and stale status, and `updated_at` is the local read time. When GitHub is unavailable, last-good data remains visible with a warning. Local VM occupancy is shown independently of GitHub's job status.
 
